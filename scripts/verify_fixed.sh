@@ -7,8 +7,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# プロキシ経由で外へ出ないようにする（送り先は 127.0.0.1 だけ）
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY 2>/dev/null || true
+export no_proxy="*" NO_PROXY="*"
+
+# このラボの Compose プロジェクト（exec の相手を取り違えないよう明示する）と起動の識別子
+LAB_ID="jusnity-pwreset-lab-console"
+COMPOSE_PROJECT="jusnity-pwreset-lab-console-solution"
+dc() { docker compose -p "$COMPOSE_PROJECT" "$@"; }
+
+valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
 PUBLIC_PORT="${LAB_PUBLIC_PORT:-18160}"
 OPS_PORT="${LAB_OPS_PORT:-18161}"
+valid_port "$PUBLIC_PORT" || { echo "FAIL LAB_PUBLIC_PORT must be 1-65535 digits (got '${PUBLIC_PORT}')" >&2; exit 1; }
+valid_port "$OPS_PORT" || { echo "FAIL LAB_OPS_PORT must be 1-65535 digits (got '${OPS_PORT}')" >&2; exit 1; }
 PUBLIC="http://127.0.0.1:${PUBLIC_PORT}"
 OPS="http://127.0.0.1:${OPS_PORT}"
 LOGIN_ID="lab-sysadmin"
@@ -25,7 +38,7 @@ fail() {
 # call <BASE> <METHOD> <PATH> [<JSON>] [<TOKEN>]  -> 状態コードを GOT_CODE に、本文を $TMP_BODY に入れる
 call() {
   local base="$1" method="$2" path="$3" json="${4:-}" token="${5:-}"
-  local args=(-sS --max-time 20 -o "$TMP_BODY" -w '%{http_code}' -X "$method" "${base}${path}")
+  local args=(-sS --noproxy '*' --max-time 20 -o "$TMP_BODY" -w '%{http_code}' -X "$method" "${base}${path}")
   if [ -n "$json" ]; then
     args+=(-H 'Content-Type: application/json' --data "$json")
   fi
@@ -44,16 +57,31 @@ expect_code() {
 }
 
 expect_error() {
-  python3 - "$TMP_BODY" "$1" <<'PY'
+  python3 - "$TMP_BODY" "$1" <<'PYX'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d.get("error") == sys.argv[2], d
-PY
+if d.get("error") != sys.argv[2]:
+    print(f"FAIL expected error={sys.argv[2]}, got {d}", file=sys.stderr); sys.exit(1)
+PYX
 }
 
 # 教材の検証のために、DBを管理者として直接見る（運用者本人のメールボックスと認証アプリの代わり）
 db_query() {
-  docker compose exec -T db psql -U postgres -d lab_console -v ON_ERROR_STOP=1 -t -A -c "$1"
+  dc exec -T db psql -U postgres -d lab_console -v ON_ERROR_STOP=1 -t -A -c "$1"
+}
+
+# HTTP の送り先と、exec で触るDBが同じ起動のものかを照らし合わせる（別のサービスが同じポートにいても取り違えない）
+assert_same_instance() {
+  local base="$1" http_inst db_inst
+  http_inst="$(curl -s --noproxy '*' --max-time 5 "${base}/ready" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    print(""); sys.exit(0)
+print(d.get("instance","") if d.get("lab")=="'"$LAB_ID"'" else "")')"
+  [ -n "$http_inst" ] || fail "readiness: ${base}/ready is not this lab (${LAB_ID}); another service may be on this port"
+  db_inst="$(db_query "SELECT instance_id FROM lab_instance" | tr -d '[:space:]')" || fail "cannot reach DB (compose project ${COMPOSE_PROJECT})"
+  [ "$http_inst" = "$db_inst" ] || fail "HTTP target (${base}) and DB are different instances (http=${http_inst} db=${db_inst})"
 }
 
 outbox_count() {
@@ -87,8 +115,8 @@ else:
 echo "=== [0] Readiness check (${OPS}/ready と ${PUBLIC}/ready) ==="
 READY_OK=0
 for _ in $(seq 1 60); do
-  C1="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "${OPS}/ready" || true)"
-  C2="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "${PUBLIC}/ready" || true)"
+  C1="$(curl -s --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "${OPS}/ready" || true)"
+  C2="$(curl -s --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "${PUBLIC}/ready" || true)"
   if [ "$C1" = "200" ] && [ "$C2" = "200" ]; then
     READY_OK=1
     break
@@ -97,6 +125,8 @@ for _ in $(seq 1 60); do
 done
 [ "$READY_OK" = "1" ] || { echo "ERROR: readiness check failed on ports ${OPS_PORT}/${PUBLIC_PORT}" >&2; exit 1; }
 echo "READY: HTTP 200"
+assert_same_instance "$OPS"
+echo "INSTANCE_MATCH: HTTP target and DB are the same instance"
 # 前回の検証で残ったロックを消して、続けて流しても同じ結果になるようにする（教材の検証専用の操作）
 db_query "DELETE FROM lab_auth_throttle" >/dev/null
 echo "THROTTLE_STATE_CLEARED"
@@ -113,12 +143,21 @@ python3 - "$TMP_BODY" "$STORED_1" <<'PY'
 import json, sys
 raw = open(sys.argv[1], encoding="utf-8").read()
 stored = sys.argv[2]
-assert len(stored) >= 16, "stored credential is missing"
-assert stored not in raw, "full credential is in the response"
-d = json.loads(raw)
-assert d["tenant_id"] == 1 and "api_credential" not in d, d
-assert d["api_credential_masked"] == "*" * 12 + stored[-4:], d
-assert d["system_prompt"], d
+err = None
+if len(stored) < 16:
+    err = "stored credential is missing"
+elif stored in raw:
+    err = "full credential is in the response"
+else:
+    d = json.loads(raw)
+    if not (d["tenant_id"] == 1 and "api_credential" not in d):
+        err = f"unexpected body: {d}"
+    elif d["api_credential_masked"] != "*" * 12 + stored[-4:]:
+        err = f"mask mismatch: {d}"
+    elif not d["system_prompt"]:
+        err = "system_prompt missing"
+if err:
+    print(f"FAIL [1] {err}", file=sys.stderr); sys.exit(1)
 PY
 echo ""
 
@@ -152,7 +191,8 @@ expect_code 200 "[3] reset confirm with the correct code"
 python3 - "$TMP_BODY" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d == {"status": "password_updated"}, d
+if d != {"status": "password_updated"}:
+    print(f"FAIL [3] unexpected confirm body: {d}", file=sys.stderr); sys.exit(1)
 PY
 echo ""
 
@@ -178,7 +218,8 @@ expect_code 200 "[5] tenants via ops entrance"
 python3 - "$TMP_BODY" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d["count"] == 3 and [it["tenant_id"] for it in d["items"]] == [1, 2, 3], d
+if not (d["count"] == 3 and [it["tenant_id"] for it in d["items"]] == [1, 2, 3]):
+    print(f"FAIL [5] unexpected tenant list: {d}", file=sys.stderr); sys.exit(1)
 PY
 call "$PUBLIC" GET /sysadmin/tenants "" "$ADMIN_TOKEN"
 expect_code 403 "[5] tenants via public entrance with a valid token"
@@ -200,11 +241,19 @@ for TENANT_ID in 1 2 3; do
 import json, sys
 raw = open(sys.argv[1], encoding="utf-8").read()
 stored = sys.argv[2]
-assert len(stored) >= 16, "stored credential is missing"
-assert stored not in raw, "full credential is in the response"
-d = json.loads(raw)
-assert d["tenant_id"] == int(sys.argv[3]) and "api_credential" not in d, d
-assert d["api_credential_masked"] == "*" * 12 + stored[-4:], d
+err = None
+if len(stored) < 16:
+    err = "stored credential is missing"
+elif stored in raw:
+    err = "full credential is in the response"
+else:
+    d = json.loads(raw)
+    if not (d["tenant_id"] == int(sys.argv[3]) and "api_credential" not in d):
+        err = f"unexpected body: {d}"
+    elif d["api_credential_masked"] != "*" * 12 + stored[-4:]:
+        err = f"mask mismatch: {d}"
+if err:
+    print(f"FAIL [6] tenant {sys.argv[3]}: {err}", file=sys.stderr); sys.exit(1)
 PY
 done
 # 設定を変えたときの応答も伏せ字であること。確かめたら元のシステムプロンプトに戻す
@@ -218,11 +267,19 @@ python3 - "$TMP_BODY" "$STORED_2" <<'PY'
 import json, sys
 raw = open(sys.argv[1], encoding="utf-8").read()
 stored = sys.argv[2]
-assert len(stored) >= 16, "stored credential is missing"
-assert stored not in raw, "full credential is in the update response"
-d = json.loads(raw)
-assert d["tenant_id"] == 2 and d["system_prompt"] == "lab-verify-ops-put" and "api_credential" not in d, d
-assert d["api_credential_masked"] == "*" * 12 + stored[-4:], d
+err = None
+if len(stored) < 16:
+    err = "stored credential is missing"
+elif stored in raw:
+    err = "full credential is in the update response"
+else:
+    d = json.loads(raw)
+    if not (d["tenant_id"] == 2 and d["system_prompt"] == "lab-verify-ops-put" and "api_credential" not in d):
+        err = f"unexpected body: {d}"
+    elif d["api_credential_masked"] != "*" * 12 + stored[-4:]:
+        err = f"mask mismatch: {d}"
+if err:
+    print(f"FAIL [6] update {err}", file=sys.stderr); sys.exit(1)
 PY
 call "$OPS" PUT /sysadmin/tenants/2/ai-settings "$ORIGINAL_PROMPT_JSON" "$ADMIN_TOKEN" >/dev/null
 expect_code 200 "[6] restore the system prompt of tenant 2"

@@ -37,8 +37,11 @@ SESSION_TTL_SECONDS = 1800       # ログイン後のトークンの有効期限
 LOGIN_MAX_FAILURES = 5           # ログインの失敗がこの回数に達したらロックする
 LOGIN_WINDOW_SECONDS = 900       # 失敗を数える時間の幅（15分）
 LOGIN_LOCK_SECONDS = 900         # ロックの長さ（15分）
+LAB_ID = "jusnity-pwreset-lab-console"  # /ready で返す、この教材の識別子（スクリプトが別のサービスと取り違えないため）
 
-pool = ConnectionPool(DB_DSN, min_size=1, max_size=8, open=False)
+# 行ロックを待つのは最大5秒まで（待ちが長引いた要求は失敗させる）
+pool = ConnectionPool(DB_DSN, min_size=1, max_size=8, open=False,
+                      kwargs={"options": "-c lock_timeout=5000"})
 
 
 @asynccontextmanager
@@ -135,6 +138,14 @@ def verify_totp(secret_b32: str, otp: Optional[str]) -> bool:
     return ok
 
 
+# 時刻は行ロックを取ったあとの実時刻（clock_timestamp()）で比べる。
+# now() はトランザクションの開始時刻なので、ロックを待った分だけ古くなる。
+
+def unknown_scope(kind: str, login_id: str) -> str:
+    """存在しないIDにも、存在するIDと同じ数え方とロックを当てるための scope（IDそのものは保存しない）。"""
+    return f"{kind}:unknown:{sha256_hex(login_id)}"
+
+
 def throttle_is_locked(cur, scope: str) -> bool:
     """scope の行を作ってロックを取り（同じ scope の要求を1件ずつ処理する）、ロック中かどうかを返す。"""
     cur.execute(
@@ -142,7 +153,7 @@ def throttle_is_locked(cur, scope: str) -> bool:
         (scope,),
     )
     cur.execute(
-        "SELECT locked_until IS NOT NULL AND locked_until > now() "
+        "SELECT locked_until IS NOT NULL AND locked_until > clock_timestamp() "
         "FROM lab_auth_throttle WHERE scope = %s FOR UPDATE",
         (scope,),
     )
@@ -155,11 +166,11 @@ def throttle_record_failure(cur, scope: str, max_failures: int, window_seconds: 
         """
         UPDATE lab_auth_throttle
            SET failed_count = CASE
-                   WHEN window_started_at IS NULL OR window_started_at < now() - make_interval(secs => %(win)s)
+                   WHEN window_started_at IS NULL OR window_started_at < clock_timestamp() - make_interval(secs => %(win)s)
                    THEN 1 ELSE failed_count + 1 END,
                window_started_at = CASE
-                   WHEN window_started_at IS NULL OR window_started_at < now() - make_interval(secs => %(win)s)
-                   THEN now() ELSE window_started_at END
+                   WHEN window_started_at IS NULL OR window_started_at < clock_timestamp() - make_interval(secs => %(win)s)
+                   THEN clock_timestamp() ELSE window_started_at END
          WHERE scope = %(scope)s
      RETURNING failed_count
         """,
@@ -168,11 +179,19 @@ def throttle_record_failure(cur, scope: str, max_failures: int, window_seconds: 
     if cur.fetchone()[0] < max_failures:
         return False
     cur.execute(
-        "UPDATE lab_auth_throttle SET locked_until = now() + make_interval(secs => %s), "
+        "UPDATE lab_auth_throttle SET locked_until = clock_timestamp() + make_interval(secs => %s), "
         "failed_count = 0, window_started_at = NULL WHERE scope = %s",
         (lock_seconds, scope),
     )
     return True
+
+
+def throttle_prune_unknown(cur) -> None:
+    """存在しないIDの記録は、ロックと窓が切れて1日たったら消す（表が増え続けないように）。"""
+    cur.execute(
+        "DELETE FROM lab_auth_throttle WHERE scope LIKE '%%:unknown:%%' "
+        "AND coalesce(greatest(locked_until, window_started_at), '-infinity') < clock_timestamp() - interval '1 day'"
+    )
 
 
 def throttle_clear(cur, scope: str) -> None:
@@ -185,10 +204,10 @@ def throttle_clear(cur, scope: str) -> None:
 
 def new_session(cur, kind: str, subject_id: int, tenant_id: Optional[int]) -> str:
     token = secrets.token_urlsafe(32)
-    cur.execute("DELETE FROM lab_sessions WHERE expires_at < now()")
+    cur.execute("DELETE FROM lab_sessions WHERE expires_at < clock_timestamp()")
     cur.execute(
         "INSERT INTO lab_sessions (token_hash, subject_kind, subject_id, tenant_id, expires_at) "
-        "VALUES (%s, %s, %s, %s, now() + make_interval(secs => %s))",
+        "VALUES (%s, %s, %s, %s, clock_timestamp() + make_interval(secs => %s))",
         (sha256_hex(token), kind, subject_id, tenant_id, SESSION_TTL_SECONDS),
     )
     return token
@@ -203,7 +222,7 @@ def session_of(cur, authorization: Optional[str], kind: str):
         return None
     cur.execute(
         "SELECT subject_id, tenant_id FROM lab_sessions "
-        "WHERE token_hash = %s AND subject_kind = %s AND expires_at > now()",
+        "WHERE token_hash = %s AND subject_kind = %s AND expires_at > clock_timestamp()",
         (sha256_hex(token), kind),
     )
     return cur.fetchone()
@@ -256,9 +275,9 @@ def health():
 def ready():
     try:
         with pool.connection(timeout=3) as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM lab_admins LIMIT 1")
-            cur.fetchone()
-        return {"status": "ready", "mode": "fixed"}
+            cur.execute("SELECT instance_id FROM lab_instance LIMIT 1")
+            instance = cur.fetchone()[0]
+        return {"status": "ready", "mode": "fixed", "lab": LAB_ID, "instance": instance}
     except Exception:
         return JSONResponse(status_code=503, content={"status": "not_ready"})
 
@@ -272,7 +291,13 @@ def _console_login(cur, body: ConsoleLoginIn):
     )
     user = cur.fetchone()
     if user is None:
+        # 存在しないIDも同じだけ計算し、同じ回数でロックする（応答からIDの有無が分からないように）
+        scope = unknown_scope("tenant-login", body.email)
+        if throttle_is_locked(cur, scope):
+            return TOO_MANY_ATTEMPTS
         verify_password(body.password, DUMMY_PASSWORD_HASH)
+        throttle_record_failure(cur, scope, LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, LOGIN_LOCK_SECONDS)
+        throttle_prune_unknown(cur)
         return INVALID_CREDENTIALS
     scope = f"tenant-login:{user[0]}"
     if throttle_is_locked(cur, scope):
@@ -309,7 +334,8 @@ def console_ai_settings(authorization: Optional[str] = Header(default=None)):
 # ---------- 運用者のパスワード再設定 ----------
 
 def _reset_request(cur, body: ResetRequestIn) -> None:
-    cur.execute("SELECT id, email FROM lab_admins WHERE login_id = %s", (body.login_id,))
+    # 運用者の行を先にロックする（ログイン・確認と同じ順。パスワードの変更と同時に走らせない）
+    cur.execute("SELECT id, email FROM lab_admins WHERE login_id = %s FOR UPDATE", (body.login_id,))
     admin = cur.fetchone()
     if admin is None:
         return
@@ -321,7 +347,7 @@ def _reset_request(cur, body: ResetRequestIn) -> None:
     cur.execute("DELETE FROM lab_reset_codes WHERE admin_id = %s AND used_at IS NULL", (admin[0],))
     cur.execute(
         "INSERT INTO lab_reset_codes (admin_id, code_hash, expires_at) "
-        "VALUES (%s, %s, now() + make_interval(secs => %s))",
+        "VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))",
         (admin[0], sha256_hex(f"{admin[0]}:{code}"), RESET_CODE_TTL_SECONDS),
     )
     # メール送信の代わりに表へ書く（本人のメールボックスに当たる）
@@ -344,9 +370,16 @@ def sysadmin_password_reset_request(body: ResetRequestIn):
 
 
 def _reset_confirm(cur, body: ResetConfirmIn):
-    cur.execute("SELECT id FROM lab_admins WHERE login_id = %s", (body.login_id,))
+    # 運用者の行をロックしてから確かめる（同じ運用者のログインは、この変更の前か後にだけ進む）
+    cur.execute("SELECT id FROM lab_admins WHERE login_id = %s FOR UPDATE", (body.login_id,))
     admin = cur.fetchone()
     if admin is None:
+        # 存在しないIDにも同じ回数制限とロックを当て、応答からIDの有無が分からないようにする
+        uscope = unknown_scope("sysadmin-reset", body.login_id)
+        if throttle_is_locked(cur, uscope):
+            return TOO_MANY_ATTEMPTS
+        throttle_record_failure(cur, uscope, RESET_MAX_FAILURES, RESET_WINDOW_SECONDS, RESET_LOCK_SECONDS)
+        throttle_prune_unknown(cur)
         return INVALID_CODE
     # 失敗はコードごとではなくアカウントごとに数える（コードを再発行しても回数は戻らない）。
     # throttle_is_locked が行ロックを取るので、同時に届いた確認も1件ずつ数えられる。
@@ -355,7 +388,7 @@ def _reset_confirm(cur, body: ResetConfirmIn):
         return TOO_MANY_ATTEMPTS
     cur.execute(
         "SELECT id, code_hash FROM lab_reset_codes "
-        "WHERE admin_id = %s AND used_at IS NULL AND expires_at > now() "
+        "WHERE admin_id = %s AND used_at IS NULL AND expires_at > clock_timestamp() "
         "ORDER BY id DESC LIMIT 1 FOR UPDATE",
         (admin[0],),
     )
@@ -366,7 +399,7 @@ def _reset_confirm(cur, body: ResetConfirmIn):
             cur.execute("DELETE FROM lab_reset_codes WHERE admin_id = %s AND used_at IS NULL", (admin[0],))
         return INVALID_CODE
     throttle_clear(cur, scope)
-    cur.execute("UPDATE lab_reset_codes SET used_at = now() WHERE id = %s", (row[0],))
+    cur.execute("UPDATE lab_reset_codes SET used_at = clock_timestamp() WHERE id = %s", (row[0],))
     cur.execute(
         "UPDATE lab_admins SET password_hash = %s WHERE id = %s",
         (hash_password(body.new_password), admin[0]),
@@ -390,12 +423,20 @@ def sysadmin_password_reset_confirm(body: ResetConfirmIn):
 
 def _sysadmin_login(cur, body: SysadminLoginIn):
     cur.execute(
-        "SELECT id, password_hash, totp_secret FROM lab_admins WHERE login_id = %s",
+        # 行ロックを取ってからパスワードのハッシュを読む。パスワードの再設定（既存のログインを消す処理）と
+        # 同時に走っても、古いパスワードで新しいログインが残ることはない
+        "SELECT id, password_hash, totp_secret FROM lab_admins WHERE login_id = %s FOR UPDATE",
         (body.login_id,),
     )
     admin = cur.fetchone()
     if admin is None:
+        # 存在しないIDも同じだけ計算し、同じ回数でロックする（応答からIDの有無が分からないように）
+        scope = unknown_scope("sysadmin-login", body.login_id)
+        if throttle_is_locked(cur, scope):
+            return TOO_MANY_ATTEMPTS
         verify_password(body.password, DUMMY_PASSWORD_HASH)
+        throttle_record_failure(cur, scope, LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, LOGIN_LOCK_SECONDS)
+        throttle_prune_unknown(cur)
         return INVALID_CREDENTIALS
     scope = f"sysadmin-login:{admin[0]}"
     if throttle_is_locked(cur, scope):
@@ -457,7 +498,7 @@ def sysadmin_update_ai_settings(
         if session_of(cur, authorization, "sysadmin") is None:
             return respond(UNAUTHORIZED)
         cur.execute(
-            "UPDATE lab_tenant_ai_settings SET system_prompt = %s, updated_at = now() WHERE tenant_id = %s",
+            "UPDATE lab_tenant_ai_settings SET system_prompt = %s, updated_at = clock_timestamp() WHERE tenant_id = %s",
             (body.system_prompt, tenant_id),
         )
         if cur.rowcount == 0:
