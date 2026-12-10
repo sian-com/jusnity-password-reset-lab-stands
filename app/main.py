@@ -1,4 +1,4 @@
-"""教材用の小さな管理コンソールAPI（脆弱性のある構成）。
+"""教材用の小さな管理コンソールAPI（修正済みの構成。解答例）。
 
 利用企業（テナント）ごとのAI機能の設定を持つSaaSの管理画面を、学習用に小さく創作したものです。
 実在するサービスの実装を写したものではありません。データはすべて架空です。
@@ -28,8 +28,11 @@ DB_DSN = os.environ.get(
     "postgresql://lab_app:lab_app_local_only_pw@db:5432/lab_console",
 )
 
-RESET_CODE_DIGITS = 4            # 確認コードの桁数（教材用の値。再現が十数秒で終わるように短くしてある）
+RESET_CODE_DIGITS = 8            # 確認コードの桁数（1億通り）
 RESET_CODE_TTL_SECONDS = 600     # 確認コードの有効期限（10分）
+RESET_MAX_FAILURES = 5           # 確認コードの失敗がこの回数に達したら再設定をロックする（コードを再発行しても回数は戻らない）
+RESET_WINDOW_SECONDS = 900       # 失敗を数える時間の幅（15分）
+RESET_LOCK_SECONDS = 900         # ロックの長さ（15分）。この間は確認も再発行も受け付けない
 SESSION_TTL_SECONDS = 1800       # ログイン後のトークンの有効期限（30分）
 LOGIN_MAX_FAILURES = 5           # ログインの失敗がこの回数に達したらロックする
 LOGIN_WINDOW_SECONDS = 900       # 失敗を数える時間の幅（15分）
@@ -47,7 +50,7 @@ async def lifespan(_app: FastAPI):
 
 # 自動生成のAPI一覧（/docs など）は出さない
 app = FastAPI(
-    title="Lab Admin Console (Vulnerable Lab)",
+    title="Lab Admin Console (Fixed Lab)",
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -212,15 +215,20 @@ AI_SETTINGS_SQL = (
 )
 
 
+def mask_credential(value: str) -> str:
+    """認証情報は末尾4文字だけを残して伏せる（どの鍵が入っているかの見分けにだけ使える）。"""
+    if len(value) < 12:
+        return "*" * 12
+    return "*" * 12 + value[-4:]
+
+
 def ai_settings_view(row) -> dict:
-    """
-    教材用に創作した実装：外部AIサービスと連携するための認証情報を、応答にそのまま（全文で）入れている。
-    """
+    """外部AIサービスと連携するための認証情報は、応答に全文を入れない（保存した値は画面へ戻さない）。"""
     return {
         "tenant_id": row[0],
         "tenant_name": row[1],
         "provider_label": row[2],
-        "api_credential": row[3],
+        "api_credential_masked": mask_credential(row[3]),
         "system_prompt": row[4],
         "updated_at": row[5].isoformat(),
     }
@@ -241,7 +249,7 @@ def respond(result) -> JSONResponse:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "mode": "vulnerable"}
+    return {"status": "ok", "mode": "fixed"}
 
 
 @app.get("/ready")
@@ -250,7 +258,7 @@ def ready():
         with pool.connection(timeout=3) as conn, conn.cursor() as cur:
             cur.execute("SELECT 1 FROM lab_admins LIMIT 1")
             cur.fetchone()
-        return {"status": "ready", "mode": "vulnerable"}
+        return {"status": "ready", "mode": "fixed"}
     except Exception:
         return JSONResponse(status_code=503, content={"status": "not_ready"})
 
@@ -305,6 +313,9 @@ def _reset_request(cur, body: ResetRequestIn) -> None:
     admin = cur.fetchone()
     if admin is None:
         return
+    # ロック中は新しいコードを出さない（再発行で試行回数を増やせないようにする）
+    if throttle_is_locked(cur, f"sysadmin-reset:{admin[0]}"):
+        return
     code = f"{secrets.randbelow(10 ** RESET_CODE_DIGITS):0{RESET_CODE_DIGITS}d}"
     # 新しいコードを出したら、それまでの未使用のコードは使えなくする
     cur.execute("DELETE FROM lab_reset_codes WHERE admin_id = %s AND used_at IS NULL", (admin[0],))
@@ -326,7 +337,7 @@ def _reset_request(cur, body: ResetRequestIn) -> None:
 
 @app.post("/sysadmin/password-reset/request")
 def sysadmin_password_reset_request(body: ResetRequestIn):
-    """確認コードを本人のメールアドレスへ送る。IDがあってもなくても同じ応答を返す。"""
+    """確認コードを本人のメールアドレスへ送る。IDの有無やロックの状態にかかわらず同じ応答を返す。"""
     with pool.connection() as conn, conn.cursor() as cur:
         _reset_request(cur, body)
     return JSONResponse(status_code=202, content={"status": "accepted"})
@@ -337,6 +348,11 @@ def _reset_confirm(cur, body: ResetConfirmIn):
     admin = cur.fetchone()
     if admin is None:
         return INVALID_CODE
+    # 失敗はコードごとではなくアカウントごとに数える（コードを再発行しても回数は戻らない）。
+    # throttle_is_locked が行ロックを取るので、同時に届いた確認も1件ずつ数えられる。
+    scope = f"sysadmin-reset:{admin[0]}"
+    if throttle_is_locked(cur, scope):
+        return TOO_MANY_ATTEMPTS
     cur.execute(
         "SELECT id, code_hash FROM lab_reset_codes "
         "WHERE admin_id = %s AND used_at IS NULL AND expires_at > now() "
@@ -344,12 +360,12 @@ def _reset_confirm(cur, body: ResetConfirmIn):
         (admin[0],),
     )
     row = cur.fetchone()
-    if row is None:
+    if row is None or not hmac.compare_digest(row[1], sha256_hex(f"{admin[0]}:{body.code}")):
+        if throttle_record_failure(cur, scope, RESET_MAX_FAILURES, RESET_WINDOW_SECONDS, RESET_LOCK_SECONDS):
+            # ロックしたら、出してあるコードも使えなくする（正しいコードでも通らない）
+            cur.execute("DELETE FROM lab_reset_codes WHERE admin_id = %s AND used_at IS NULL", (admin[0],))
         return INVALID_CODE
-    if not hmac.compare_digest(row[1], sha256_hex(f"{admin[0]}:{body.code}")):
-        # 教材用に創作した脆弱性：確認コードをまちがえた回数を数えていない。
-        # 有効期限（10分）の間は、当たるまで何回でも試せる。
-        return INVALID_CODE
+    throttle_clear(cur, scope)
     cur.execute("UPDATE lab_reset_codes SET used_at = now() WHERE id = %s", (row[0],))
     cur.execute(
         "UPDATE lab_admins SET password_hash = %s WHERE id = %s",
@@ -387,10 +403,12 @@ def _sysadmin_login(cur, body: SysadminLoginIn):
     if not verify_password(body.password, admin[1]):
         throttle_record_failure(cur, scope, LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, LOGIN_LOCK_SECONDS)
         return INVALID_CREDENTIALS
-    # 教材用に創作した実装：二要素認証（TOTP）が任意。
-    # otp を送らなければ、パスワードだけで運用者としてログインできる。
-    if body.otp is not None and not verify_totp(admin[2], body.otp):
+    # 運用者のログインは二要素認証（TOTP）を必須にする。otp が無い・誤りのときは入れない。
+    # パスワードを再設定しても、認証アプリの鍵（totp_secret）は変わらない。
+    if not verify_totp(admin[2], body.otp):
         throttle_record_failure(cur, scope, LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, LOGIN_LOCK_SECONDS)
+        if body.otp is None:
+            return 401, {"error": "mfa_required", "message": "認証アプリのコード（otp）が必要です"}
         return 401, {"error": "invalid_otp", "message": "認証コードが違います"}
     throttle_clear(cur, scope)
     token = new_session(cur, "sysadmin", admin[0], None)

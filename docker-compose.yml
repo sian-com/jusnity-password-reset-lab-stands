@@ -1,4 +1,4 @@
-name: jusnity-pwreset-lab-console-main
+name: jusnity-pwreset-lab-console-solution
 
 services:
   db:
