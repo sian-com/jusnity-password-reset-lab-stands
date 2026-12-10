@@ -58,7 +58,7 @@ docker compose up -d --build
 docker compose down -v
 ```
 
-**`verify_fixed.sh`は、この解答例そのものの回帰検査です。** 確認コードの桁数（8桁）、エラー名（`ops_entrance_only`・`mfa_required`・`invalid_otp`・`too_many_attempts`）、状態コード（`403`・`429`など）、ロックまでの回数（5回）と長さ（15分）、伏せ字の項目名と形（`api_credential_masked`）、DBの表と列の名前（`lab_auth_throttle`・`totp_secret`・`api_credential`）を決め打ちしています。上限の回数や断り方が違う直し方は、正しくてもこのスクリプトでは落ちます。別の直し方の答え合わせには、`main`ブランチの`scripts/reproduce.sh`（防げていれば終了コード3）と、両ブランチにある`scripts/check_normal.sh`（正しい手順が通れば終了コード0）を使ってください。
+**`verify_fixed.sh`は、この解答例そのものの回帰検査です。** 確認コードの桁数（8桁）、エラー名（`ops_entrance_only`・`mfa_required`・`invalid_otp`・`too_many_attempts`）、状態コード（`403`・`429`など）、ロックまでの回数（5回）と長さ（15分）、伏せ字の項目名と形（`api_credential_masked`）、DBの表と列の名前（`lab_auth_throttle`・`totp_secret`・`api_credential`）を決め打ちしています。上限の回数や断り方が違う直し方は、正しくてもこのスクリプトでは落ちます。別の直し方の答え合わせには、`main`ブランチの`scripts/reproduce.sh`（攻撃の流れが止まれば終了コード3）と、両ブランチにある`scripts/check_normal.sh`（正しい手順が通れば終了コード0）を使ってください。ただし`reproduce.sh`の終了コード3は最初に止まった1段を示すだけで、コード層が十分か（再発行で回数が戻らないか、ロックがすぐ解けないか）までは判定しません。コード層が十分かは記事の自動採点で確かめます。
 
 `verify_fixed.sh`は両方の入口の`/ready`を最大60秒待ったあと、次の8項目を順に確かめ、1件でも失敗すると終了コード1で停止します。
 
