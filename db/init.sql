@@ -66,6 +66,13 @@ CREATE TABLE lab_sessions (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
+-- この起動の識別子（初期化のたびに作り直す乱数）。/ready が返し、スクリプトが「HTTPの送り先」と
+-- 「docker compose exec で触るDB」が同じ起動のものかを照らし合わせるのに使う
+CREATE TABLE lab_instance (
+    instance_id TEXT PRIMARY KEY
+);
+INSERT INTO lab_instance (instance_id) VALUES (md5(random()::text || clock_timestamp()::text || pg_backend_pid()::text));
+
 -- 認証の失敗回数（scope ごとに数えて一定時間ロックする）
 CREATE TABLE lab_auth_throttle (
     scope TEXT PRIMARY KEY,
@@ -96,14 +103,17 @@ INSERT INTO lab_tenant_ai_settings (tenant_id, provider_label, api_credential, s
 INSERT INTO lab_admins (login_id, email, display_name, password_hash, totp_secret) VALUES
 ('lab-sysadmin', 'sysadmin@lab-console.example.com', '運用 管理者（見本）', 'scrypt$16384$8$1$359ba93b70d9ee5ce9bc9a40d30464ba$295f36018abe26b630ef746906e0a077a13fbd4d58c7dae617377b90ae169514', 'BBIXRMT3QBLJFEBDKBAIXZU5HKRTNJWE');
 
--- アプリ用ロールには使う表と操作だけを許可する（メールの代わりの表は書き込みだけ）
+-- アプリ用ロールには使う表と操作だけを許可する（メールの代わりの表は書き込みだけ。更新は使う列だけ）
 REVOKE ALL ON DATABASE lab_console FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_console TO lab_app;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_app;
 
-GRANT SELECT ON lab_tenants, lab_tenant_users TO lab_app;
-GRANT SELECT, UPDATE ON lab_tenant_ai_settings, lab_admins TO lab_app;
+GRANT SELECT ON lab_tenants, lab_tenant_users, lab_instance TO lab_app;
+GRANT SELECT ON lab_tenant_ai_settings, lab_admins TO lab_app;
+-- 更新できるのは、アプリが書き換える列だけ（totp_secret・api_credential などは更新できない）
+GRANT UPDATE (password_hash) ON lab_admins TO lab_app;
+GRANT UPDATE (system_prompt, updated_at) ON lab_tenant_ai_settings TO lab_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON lab_reset_codes, lab_sessions, lab_auth_throttle TO lab_app;
 GRANT INSERT ON lab_mail_outbox TO lab_app;
 GRANT USAGE ON SEQUENCE lab_reset_codes_id_seq, lab_mail_outbox_id_seq TO lab_app;

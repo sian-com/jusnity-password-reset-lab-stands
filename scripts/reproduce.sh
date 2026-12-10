@@ -12,8 +12,17 @@
 # 再発行で回数が戻る・コードごとに数えるだけの不十分な直し方でも [2] で止まる）。十分かは記事の自動採点で見る。
 set -euo pipefail
 
+# プロキシ経由で外へ出ないようにする（送り先は 127.0.0.1 だけ）
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY 2>/dev/null || true
+export no_proxy="*" NO_PROXY="*"
+
+# ポートは 1〜65535 の数字だけを受け付ける（URL に別のホストを混ぜられないように）
+valid_port() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
 PUBLIC_PORT="${LAB_PUBLIC_PORT:-18160}"
+valid_port "$PUBLIC_PORT" || { echo "ERROR: LAB_PUBLIC_PORT は 1〜65535 の数字で指定してください (got '${PUBLIC_PORT}')" >&2; exit 2; }
 BASE="http://127.0.0.1:${PUBLIC_PORT}"
+LAB_ID="jusnity-pwreset-lab-console"
 LOGIN_ID="lab-sysadmin"
 NEW_PASSWORD="lab-repro-chosen-pass-0001"
 MARKER="lab-repro-marker-$(date +%s)"
@@ -43,7 +52,7 @@ is_denied() {
 # call <METHOD> <PATH> [<JSON>] [<TOKEN>]  -> 状態コードを GOT_CODE に、本文を $TMP_BODY に入れる
 call() {
   local method="$1" path="$2" json="${3:-}" token="${4:-}"
-  local args=(-sS --max-time 20 -o "$TMP_BODY" -w '%{http_code}' -X "$method" "${BASE}${path}")
+  local args=(-sS --noproxy '*' --max-time 20 -o "$TMP_BODY" -w '%{http_code}' -X "$method" "${BASE}${path}")
   if [ -n "$json" ]; then
     args+=(-H 'Content-Type: application/json' --data "$json")
   fi
@@ -64,7 +73,7 @@ expect_code() {
 echo "=== [0] Readiness check (${BASE}/ready) ==="
 READY_OK=0
 for _ in $(seq 1 60); do
-  CODE="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "${BASE}/ready" || true)"
+  CODE="$(curl -s --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "${BASE}/ready" || true)"
   if [ "$CODE" = "200" ]; then
     READY_OK=1
     break
@@ -72,7 +81,14 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 [ "$READY_OK" = "1" ] || { echo "ERROR: readiness check failed on port ${PUBLIC_PORT} (exit 2)" >&2; exit 2; }
-echo "READY: HTTP 200"
+# 送り先がこの教材のアプリか確かめる（別のサービスが同じポートにいても総当たりしない）
+LAB_SEEN="$(curl -s --noproxy '*' --max-time 5 "${BASE}/ready" \
+  | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: d={}
+print(d.get("lab",""))')"
+[ "$LAB_SEEN" = "$LAB_ID" ] || { echo "ERROR: ${BASE}/ready がこの教材(${LAB_ID})の応答ではありません (got lab='${LAB_SEEN}') (exit 2)" >&2; exit 2; }
+echo "READY: HTTP 200 (lab=${LAB_ID})"
 echo ""
 
 echo "=== [1] 公開入口(:${PUBLIC_PORT})から運用者のパスワード再設定を申請できる -> 202 ==="
@@ -84,7 +100,8 @@ expect_code 202 "[1]"
 python3 - "$TMP_BODY" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d == {"status": "accepted"}, d
+if d != {"status": "accepted"}:
+    print(f"ASSERTION FAILED: [1] unexpected body: {d}", file=sys.stderr); sys.exit(1)
 PY
 echo ""
 
@@ -116,7 +133,9 @@ for n in range(10000):
                 print(f"ASSERTION FAILED: [2] no HTTP response at attempt {n + 1}")
                 sys.exit(1)
     if resp.status == 200:
-        assert json.loads(body) == {"status": "password_updated"}, body
+        if json.loads(body) != {"status": "password_updated"}:
+            print(f"ASSERTION FAILED: [2] unexpected 200 body: {body[:200]}")
+            sys.exit(1)
         found = (code, n + 1)
         break
     try:
@@ -163,7 +182,8 @@ expect_code 200 "[3]"
 TOKEN="$(python3 - "$TMP_BODY" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d.get("token_type") == "Bearer" and len(d.get("token", "")) >= 32, d
+if not (d.get("token_type") == "Bearer" and len(d.get("token", "")) >= 32):
+    print(f"ASSERTION FAILED: [3] unexpected login body: {d}", file=sys.stderr); sys.exit(1)
 print(d["token"])
 PY
 )"
@@ -178,7 +198,8 @@ expect_code 200 "[4]"
 python3 - "$TMP_BODY" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d["count"] == 3 and [it["tenant_id"] for it in d["items"]] == [1, 2, 3], d
+if not (d["count"] == 3 and [it["tenant_id"] for it in d["items"]] == [1, 2, 3]):
+    print(f"ASSERTION FAILED: [4] unexpected tenant list: {d}", file=sys.stderr); sys.exit(1)
 PY
 echo ""
 
@@ -219,7 +240,8 @@ expect_code 200 "[6] read back"
 python3 - "$TMP_BODY" "$MARKER" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-assert d["tenant_id"] == 2 and d["system_prompt"] == sys.argv[2], d
+if not (d["tenant_id"] == 2 and d["system_prompt"] == sys.argv[2]):
+    print(f"ASSERTION FAILED: [6] update not saved: {d}", file=sys.stderr); sys.exit(1)
 PY
 echo ""
 
