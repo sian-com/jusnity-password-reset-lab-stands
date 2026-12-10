@@ -6,8 +6,10 @@
 #   0  攻撃の流れが最後まで成立した（脆弱性が残っている）
 #   1  想定外の応答や形式の不一致（スクリプトと環境の食い違い。修正の成否の判定には使わない）
 #   2  起動の確認に失敗した（/ready が 200 を返さない）
-#   3  どこかの段で攻撃が止められた（"STOPPED at [n]" の行に、どの段で何が返ったかを出す）
-# 止まるのは最初に防いだ1段だけ。残りの層が直っているかは、この終了コードからは分からない。
+#   3  どこかの段で攻撃の流れが止まった（"STOPPED at [n]" の行に、どの段で何が返ったかを出す）
+# 止まるのは最初の1段だけ。残りの層が直っているかは、この終了コードからは分からない。
+# とくに [2] で止まっても、コード層が十分かは分からない（1通のコードの4桁空間を一度なぞるだけなので、
+# 再発行で回数が戻る・コードごとに数えるだけの不十分な直し方でも [2] で止まる）。十分かは記事の自動採点で見る。
 set -euo pipefail
 
 PUBLIC_PORT="${LAB_PUBLIC_PORT:-18160}"
@@ -125,8 +127,11 @@ for n in range(10000):
     if resp.status == 400 and err == "invalid_or_expired_code":
         pass
     elif resp.status in (400, 401, 403, 404, 423, 429):
-        # 別の誤り・遮断・ロックは、制限が働いた印なのですぐ止める（終了コード 3）
+        # 別の誤り・遮断・ロックで、この起動では4桁の順送りが途中で止まった（終了コード 3）。
+        # ただしこれは「コード層が十分」を意味しない：reproduce.sh は1通のコードの4桁空間を一度なぞるだけで、
+        # 回数の上限が十分か（再発行のたびに回数が戻らないか、ロックがすぐ解けないか）は確かめられない。
         print(f"STOPPED at [2] attempt {n + 1} (code {code}): HTTP {resp.status} {body[:200]}")
+        print("NOTE: [2] の停止は4桁の順送りが当たらなかったことだけを示す。コード層が十分かは示さない（記事の自動採点で確認）。")
         print("RESULT: the attack was stopped (exit 3)")
         sys.exit(3)
     else:
@@ -136,8 +141,10 @@ for n in range(10000):
         print(f"  ... {n + 1} attempts, still HTTP 400")
 conn.close()
 if found is None:
-    # 4桁を全部試しても当たらない＝コードが4桁ではなくなった（総当たりが成立しなかった）
+    # 10000通りの4桁をすべて送っても当たらなかった（コードが4桁でなくなった、途中で失効する、などの可能性）。
+    # これは「この起動では4桁の順送りが成立しなかった」だけで、コード層が十分であることの証拠ではない。
     print("STOPPED at [2]: NOT FOUND, 10000 attempts all returned HTTP 400")
+    print("NOTE: [2] の停止は4桁の順送りが当たらなかったことだけを示す。コード層が十分かは示さない（記事の自動採点で確認）。")
     print("RESULT: the attack was stopped (exit 3)")
     sys.exit(3)
 print(f"CODE_ACCEPTED: attempts={found[1]} elapsed={time.time() - started:.1f}s (HTTP 200 password_updated)")
